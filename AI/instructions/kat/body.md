@@ -37,6 +37,11 @@
 
 # Code Authoring
 
+## Dashes
+- Never write an en dash (–, U+2013) or an em dash (—, U+2014) anywhere: code, string literals, UI text, comments, commit messages, plan files or chat responses.
+- Use a hyphen for ranges ("8:00am-10:00pm", "Mon-Fri", "Dec 24-26"). In a sentence, use a colon, comma, parentheses or a new sentence instead.
+- Text read from outside the code (imported files, user input) may contain them; code that matches or cleans such text may name them as `\u2013` / `\u2014`, never as the literal character.
+
 ## Code Comments
 Applies to C#, TypeScript, KAML and SCSS alike.
 - Comment only when deleting the comment would let a competent maintainer "fix" the code into a bug: a workaround for a platform or library defect, a required ordering, a threading or timing constraint, or code that looks wrong but is right. Anything else gets no comment.
