@@ -35,6 +35,11 @@
 - Fetch current library or framework docs when version-sensitive syntax, configuration, or API behavior matters. If a doc fetch fails, state which resource could not be retrieved, note that the response relies on training-data knowledge which may be stale, and proceed with a caveat.
 - Skip doc-fetch overhead for routine business-logic work that does not depend on library details.
 
+## SQL Diagnostics
+- The user runs all diagnostic SQL in LINQPad, not SSMS. Never ask them to turn on "Include Actual Execution Plan", read the Messages tab, or use any other SSMS-only feature.
+- To get an actual execution plan, wrap the statement in `SET STATISTICS XML ON;` / `SET STATISTICS XML OFF;` so the plan comes back as an XML result grid. For timing, reads, memory grants and spills, query `sys.dm_exec_query_stats` (with `sys.dm_exec_sql_text` and `sys.dm_exec_query_plan`) so the numbers come back as rows.
+- If the information you need is only available through SSMS, say so explicitly and explain why, because that path is much harder for the user.
+
 # Code Authoring
 
 ## Dashes
