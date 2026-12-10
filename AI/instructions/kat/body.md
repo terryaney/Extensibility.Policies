@@ -37,7 +37,8 @@
 
 ## SQL Diagnostics
 - The user runs all diagnostic SQL in LINQPad, not SSMS. Never ask them to turn on "Include Actual Execution Plan", read the Messages tab, or use any other SSMS-only feature.
-- To get an actual execution plan, wrap the statement in `SET STATISTICS XML ON;` / `SET STATISTICS XML OFF;` so the plan comes back as an XML result grid. For timing, reads, memory grants and spills, query `sys.dm_exec_query_stats` (with `sys.dm_exec_sql_text` and `sys.dm_exec_query_plan`) so the numbers come back as rows.
+- To get an actual execution plan, wrap the statement in `SET STATISTICS XML ON;` / `SET STATISTICS XML OFF;` so the plan comes back as an XML result grid. That plan already carries elapsed and CPU time, reads, memory grant, spills and warnings, so read those from it rather than querying `sys.dm_exec_query_stats`, whose text filters also match other users' queries.
+- Ask the user to save LINQPad results as HTML in a shared folder; parse the plan XML from that file yourself.
 - If the information you need is only available through SSMS, say so explicitly and explain why, because that path is much harder for the user.
 
 # Code Authoring
