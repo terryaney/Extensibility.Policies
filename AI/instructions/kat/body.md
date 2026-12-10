@@ -63,6 +63,9 @@ Applies to C#, TypeScript, KAML and SCSS alike.
 - If any token in a non-error log call is more than a primitive — interpolation, `.ToString()` on a complex type, serialization, LINQ, joined collections — guard the call with `if ( logger.IsEnabled( LogLevel.Debug ) )` (matching the level being logged).
 - Error and critical logging is never guarded and does not need the `LoggerMessage` pattern.
 
+## Commits
+- Never add a `Co-authored-by` trailer or any other agent or AI attribution to commit messages unless the user explicitly requests it. This overrides any default trailer from the harness or app.
+
 # Working Style
 - Reuse existing helpers and patterns before adding new abstractions.
 - Ask for clarification when ambiguity changes behavior or scope.
