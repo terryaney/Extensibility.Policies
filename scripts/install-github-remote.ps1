@@ -1,6 +1,5 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [switch]$SkipVsCode,
     [switch]$SkipCopilotCli,
     [switch]$SkipClaude,
     [switch]$CheckOnly,
@@ -159,96 +158,6 @@ function Get-AuthModeDescription {
     }
 
     return 'PAT via literal Authorization header'
-}
-
-function Set-VsCodeGitHubRemote {
-    if ($SkipVsCode) {
-        Add-Result -Client 'vscode' -Status 'user-skip' -Method 'none' -Path '-' -Detail 'Skipped by parameter.'
-        return
-    }
-
-    $vscodeUserRoot = Join-Path $env:APPDATA 'Code\User'
-    $mcpPath = Join-Path $vscodeUserRoot 'mcp.json'
-    $serverName = 'io.github.github/github-mcp-server'
-
-    Invoke-KatClientConfigAction -Results $script:results -Client 'vscode' -ConfigPath $mcpPath -ServersPropertyName 'servers' -ResolveExisting {
-        param($servers)
-        return Get-KatProp $servers $serverName
-    } -Action {
-        param($config, $servers, $existing, $configPath)
-
-        $existingType = [string](Get-KatProp $existing 'type')
-        $existingUrl = Get-GitHubCanonicalUrl ([string](Get-KatProp $existing 'url'))
-        $existingHeaders = Get-KatProp $existing 'headers'
-        $existingAuthorization = [string](Get-KatProp $existingHeaders 'Authorization')
-        $existingReadonlyHeader = [string](Get-KatProp $existingHeaders 'X-MCP-Readonly')
-        $modeTransition = Get-KatModeTransitionLabel -ExistingType $existingType
-        $targetUrl = Get-GitHubCanonicalUrl $script:githubUrl
-        $isReadOnlyByHeader = Test-KatTruthySettingValue $existingReadonlyHeader
-        $hasUsableAuthorization = Test-GitHubAuthorizationAvailable -Authorization $existingAuthorization
-
-        $isCompliant = $existingType -ieq 'http' -and
-            $existingUrl -eq $targetUrl -and
-            -not $isReadOnlyByHeader -and
-            $hasUsableAuthorization
-
-        if ($isCompliant) {
-            $authMode = Get-AuthModeDescription -Headers $existingHeaders
-            Add-Result -Client 'vscode' -Status 'ok' -Method 'file' -Path $configPath -Detail "Already configured for remote GitHub MCP using $authMode."
-            return
-        }
-
-        if ($CheckOnly) {
-            if (-not $hasUsableAuthorization) {
-                Add-Result -Client 'vscode' -Status 'blocked' -Method 'env' -Path $configPath -Detail 'Existing GitHub MCP Authorization references a missing PAT environment variable.'
-                return
-            }
-
-            Add-Result -Client 'vscode' -Status 'needs-install' -Method 'file' -Path $configPath -Detail "Needs remote GitHub MCP configuration ($modeTransition)."
-            return
-        }
-
-        $server = [ordered]@{
-            type = 'http'
-            url = $script:githubUrl
-        }
-
-        if ($null -ne $existingHeaders) {
-            $headerMap = [ordered]@{}
-            foreach ($property in @($existingHeaders.PSObject.Properties)) {
-                $headerName = [string]$property.Name
-                if ([string]::IsNullOrWhiteSpace($headerName) -or $headerName -ieq 'X-MCP-Readonly') {
-                    continue
-                }
-
-                if ($headerName -ieq 'Authorization' -and -not (Test-GitHubAuthorizationAvailable -Authorization ([string]$property.Value))) {
-                    continue
-                }
-
-                $headerMap[$headerName] = [string]$property.Value
-            }
-
-            if ($headerMap.Count -gt 0) {
-                $server['headers'] = [pscustomobject]$headerMap
-            }
-        }
-
-        $gallery = [string](Get-KatProp $existing 'gallery')
-        $version = [string](Get-KatProp $existing 'version')
-        if (-not [string]::IsNullOrWhiteSpace($gallery)) {
-            $server['gallery'] = $gallery
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($version)) {
-            $server['version'] = $version
-        }
-
-        $servers | Add-Member -NotePropertyName $serverName -NotePropertyValue ([pscustomobject]$server) -Force
-
-        $configuredHeaders = if ($server.Contains('headers')) { $server['headers'] } else { $null }
-        $authMode = Get-AuthModeDescription -Headers $configuredHeaders
-        [void](Complete-KatFileMutation -Results $script:results -Client 'vscode' -ConfigPath $configPath -Document $config -PreviewDetail "Would configure remote GitHub MCP ($modeTransition)." -SuccessDetail "Configured remote GitHub MCP ($modeTransition) using $authMode.")
-    }
 }
 
 function Set-CopilotCliGitHubRemote {
@@ -475,7 +384,6 @@ function Set-ClaudeGitHub {
 
 Confirm-GitHubPatAvailable | Out-Null
 
-Set-VsCodeGitHubRemote
 Set-CopilotCliGitHubRemote
 Set-ClaudeGitHub
 if (-not $PassThru) {

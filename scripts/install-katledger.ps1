@@ -1,6 +1,5 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [switch]$SkipVsCode,
     [switch]$SkipCopilotCli,
     [switch]$SkipClaude,
     [switch]$CheckOnly,
@@ -391,63 +390,6 @@ function New-KatLedgerServerDefinition {
     return [pscustomobject]$server
 }
 
-function Test-VsCodeInstalled {
-    $vscodeUserRoot = Join-Path $env:APPDATA 'Code\User'
-    return (Test-KatCommandAvailable -Name 'code') -or (Test-Path -LiteralPath $vscodeUserRoot)
-}
-
-function Set-VsCodeKatLedger {
-    param([object]$RuntimeState)
-
-    if ($SkipVsCode) {
-        Add-Result -Client 'vscode' -Status 'user-skip' -Method 'none' -Path '-' -Detail 'Skipped by parameter.'
-        return
-    }
-
-    if (-not (Test-VsCodeInstalled)) {
-        Add-Result -Client 'vscode' -Status 'no-client' -Method 'none' -Path '-' -Detail 'VS Code user profile was not detected.'
-        return
-    }
-
-    $vscodeUserRoot = Join-Path $env:APPDATA 'Code\User'
-    $mcpPath = Join-Path $vscodeUserRoot 'mcp.json'
-
-    Invoke-KatClientConfigAction -Results $script:results -Client 'vscode' -ConfigPath $mcpPath -ServersPropertyName 'servers' -ResolveExisting {
-        param($servers)
-        return Get-KatProp $servers $script:serverName
-    } -Action {
-        param($config, $servers, $existing, $configPath)
-
-        $existingType = [string](Get-KatProp $existing 'type')
-        $existingCommand = [string](Get-KatProp $existing 'command')
-        $existingArgs = @((Get-KatProp $existing 'args'))
-        $modeTransition = Get-KatLedgerModeTransitionLabel -ExistingType $existingType
-
-        $isCompliant = $RuntimeState.Ready -and
-            $existingType -ieq 'stdio' -and
-            (Test-KatLedgerCommandMatch $existingCommand) -and
-            (Test-KatLedgerArgsMatch $existingArgs)
-
-        if ($isCompliant) {
-            Add-Result -Client 'vscode' -Status 'ok' -Method 'file' -Path $configPath -Detail "Already configured for local KatLedger stdio using $script:exePath."
-            return
-        }
-
-        if ($CheckOnly) {
-            Add-Result -Client 'vscode' -Status (Get-KatLedgerCheckOnlyStatus -RuntimeState $RuntimeState) -Method 'file' -Path $configPath -Detail (Get-KatLedgerCheckOnlyDetail -RuntimeState $RuntimeState -ModeTransition $modeTransition)
-            return
-        }
-
-        if (-not $RuntimeState.Configurable) {
-            Add-Result -Client 'vscode' -Status 'blocked' -Method 'file' -Path $configPath -Detail "KatLedger runtime is unavailable, so VS Code config was not updated. $($RuntimeState.Detail)"
-            return
-        }
-
-        $servers | Add-Member -NotePropertyName $script:serverName -NotePropertyValue (New-KatLedgerServerDefinition -Existing $existing) -Force
-        [void](Complete-KatFileMutation -Results $script:results -Client 'vscode' -ConfigPath $configPath -Document $config -PreviewDetail "Would configure local KatLedger stdio server ($modeTransition) to run $script:exePath." -SuccessDetail "Configured local KatLedger stdio server ($modeTransition) to run $script:exePath.")
-    }
-}
-
 function Set-CopilotCliKatLedger {
     param([object]$RuntimeState)
 
@@ -557,7 +499,6 @@ function Set-ClaudeKatLedger {
 
 $runtimeState = New-KatLedgerRuntimeState
 
-Set-VsCodeKatLedger -RuntimeState $runtimeState
 Set-CopilotCliKatLedger -RuntimeState $runtimeState
 Set-ClaudeKatLedger -RuntimeState $runtimeState
 if (-not $PassThru) {

@@ -19,17 +19,18 @@ The renderer accomplishes four things:
 
 1. Discover the install roots for BTR configurations, VS Code, Copilot CLI, Claude, Codex CLI, and Windows Terminal.
 2. Scan known managed roots and remove only KAT-managed files and directories before republishing.
-3. Parse canonical `meta.jsonc` files, including line comments.
-4. Render target-specific frontmatter and write the final published files.
-5. Install supporting skill files as copied managed files beside the rendered `SKILL.md` files.
-6. Generate `~/.claude/CLAUDE.md` from the enabled instruction imports.
-7. Splice the enabled Codex instructions into each target `AGENTS.md` as a single delimited region, and strip that region from every `AGENTS.md` that no longer has enabled content. See [Codex AGENTS.md Region](#codex-agentsmd-region).
-8. Deploy `Terminal/settings.json` to local user install folder.
-9. Deploy `.editorconfig` to `C:\BTR\.editorconfig`.
-10. Mark rendered files as read-only and stamp managed plain files with a `CreatedBy=KAT` alternate data stream when possible.
-11. Install ripgrep via winget (with auto-upgrade).
-12. Bootstrap MCP servers when requested by canonical agent tool metadata.
-13. Print a deployment matrix plus compatibility summary after each run.
+3. Remove retired KAT-owned artifacts listed in `Get-LegacyArtifacts`. See [Legacy Cleanup](#legacy-cleanup).
+4. Parse canonical `meta.jsonc` files, including line comments.
+5. Render target-specific frontmatter and write the final published files.
+6. Install supporting skill files as copied managed files beside the rendered `SKILL.md` files.
+7. Generate `~/.claude/CLAUDE.md` from the enabled instruction imports.
+8. Splice the enabled Codex instructions into each target `AGENTS.md` as a single delimited region, and strip that region from every `AGENTS.md` that no longer has enabled content. See [Codex AGENTS.md Region](#codex-agentsmd-region).
+9. Deploy `Terminal/settings.json` to local user install folder.
+10. Deploy `.editorconfig` to `C:\BTR\.editorconfig`.
+11. Mark rendered files as read-only and stamp managed plain files with a `CreatedBy=KAT` alternate data stream when possible.
+12. Install ripgrep via winget (with auto-upgrade).
+13. Bootstrap MCP servers when requested by canonical agent tool metadata.
+14. Print a deployment matrix plus compatibility summary after each run.
 
 Codex is opt-in per artifact: `enabled.copilot` and `enabled.claude` default to `true`, but `enabled.codex` defaults to `false`. The asymmetry is deliberate — see [Codex CLI](#codex-cli) under Compatibility Notes.
 
@@ -37,10 +38,10 @@ Codex is opt-in per artifact: `enabled.copilot` and `enabled.claude` default to 
 
 | Canonical Type | VS Code | Copilot CLI | Claude | Codex CLI |
 |------|------|------|------|------|
-| Agents | `%APPDATA%/Code/User/prompts/*.agent.md`¹ | `~/.copilot/agents/*.agent.md`¹ | `~/.claude/agents/*.md`¹ | not published — out of scope³ |
-| Instructions | `%APPDATA%/Code/User/instructions/*.instructions.md`¹ | `~/.copilot/instructions/*.instructions.md`¹ | `~/.claude/instructions/*.md` and generated `~/.claude/CLAUDE.md` imports for global instructions, or `~/.claude/rules/*.md`¹ for path-scoped instructions | a delimited region inside `~/.codex/AGENTS.md`, or inside `<repo>/AGENTS.md`⁴ |
+| Agents | `~/.copilot/agents/*.agent.md`¹ ⁶ | `~/.copilot/agents/*.agent.md`¹ | `~/.claude/agents/*.md`¹ | not published — out of scope³ |
+| Instructions | `~/.copilot/instructions/*.instructions.md`¹ ⁶ | `~/.copilot/instructions/*.instructions.md`¹ | `~/.claude/instructions/*.md` and generated `~/.claude/CLAUDE.md` imports for global instructions, or `~/.claude/rules/*.md`¹ for path-scoped instructions | a delimited region inside `~/.codex/AGENTS.md`, or inside `<repo>/AGENTS.md`⁴ |
 | Skills | `~/.copilot/skills/<id>/`² | `~/.copilot/skills/<id>/`² | `~/.claude/skills/<id>/`² | `~/.agents/skills/<id>/`⁵ |
-| MCP servers | `%APPDATA%/Code/User/mcp.json` | `~/.copilot/mcp-config.json` | `~/.claude.json` | not configured — out of scope³ |
+| MCP servers | `~/.copilot/mcp-config.json`⁶ | `~/.copilot/mcp-config.json` | `~/.claude.json` | not configured — out of scope³ |
 
 ¹ When `enabled.repositories` includes repo-local targets, the equivalent repo paths are also published: `.github/agents/*.agent.md`, `.claude/agents/*.md`, `.github/instructions/*.instructions.md`, and either `.claude/instructions/*.md` plus generated `.claude/CLAUDE.md` imports for global instructions or `.claude/rules/*.md` for path-scoped instructions.
 
@@ -51,6 +52,8 @@ Codex is opt-in per artifact: `enabled.copilot` and `enabled.claude` default to 
 ⁴ Repo-scoped Codex instructions go to `<repo>/AGENTS.md`. All enabled instructions for one file share a single region, ordered by id, each under a literal `###### <id> instructions ######` heading. Codex has no `applyTo` equivalent, so `instructions.scope` is rendered as a prose preamble and the sync warns that it is a soft gate.
 
 ⁵ Repo-scoped Codex skills go to `<repo>/.agents/skills/<id>/`. Codex reads only `name` and `description` from `SKILL.md` frontmatter, so license, compatibility, and context are dropped. `commands/` and `agents/` folders are not copied — Codex has no analogue for either. All other bundled support files are copied as they are for every other client.
+
+⁶ VS Code's Copilot agent runtime is the same runtime as Copilot CLI and the Copilot app, and reads `~/.copilot` directly. A user-level artifact enabled for either Copilot sub-client is written once there, using the Copilot CLI render (CLI model ids and tool names); the VS Code-only `agents`/`handoffs` frontmatter is therefore not emitted at user level. The managed VS Code settings also point VS Code's deprecated Local harness at `~/.copilot/agents` and `~/.copilot/instructions`. The former `%APPDATA%/Code/User` destinations are removed by [Legacy Cleanup](#legacy-cleanup).
 
 External installable skills use provider-native locations. With the current `skills-cli` behavior, GitHub Copilot installs land under `.agents/skills/` for project scope and `~/.agents/skills/` for global scope, while Claude installs use `.claude/skills/` or `~/.claude/skills/`. Note that this is the same directory Codex uses for its global skills — see [Shared Skill Directory](#shared-skill-directory).
 
@@ -66,6 +69,18 @@ The renderer is intentionally conservative about what it deletes.
 - Repo-local cleanup collapses empty `.github`, `.claude`, and `.agents` ancestor folders back toward configured repository roots.
 - If an `enabled.repositories` entry is removed or changed, cleanup of the previously targeted repository is manual.
 - Published skill target folders are reused only when remaining contents are still KAT-managed.
+
+### Legacy Cleanup
+
+When a destination is retired, the renderer stops writing it but existing installs still hold the old copies. `Get-LegacyArtifacts` in `scripts/update.ps1` is the single hard-coded list of those retired artifacts; every sync removes whatever is still present, and the report prints a `Legacy Cleanup` section listing what was removed or blocked. Whenever support for a destination, file, MCP entry, or setting is dropped, add an entry there in the same change.
+
+| Kind | Ownership test | Removes |
+|---|---|---|
+| `ManagedFiles` | `CreatedBy=KAT` marker (same test as managed roots) | KAT-marked files under the folder; unmarked user files and the folder itself stay. |
+| `McpServer` | The exact server key KAT's installer wrote | That key from the client MCP config; other servers stay. |
+| `VsCodeSetting` | A key KAT's settings safeguard wrote | That key from the setting object (the whole setting when `Key` is empty, or when the object becomes empty). |
+
+Current entries retire the VS Code Local harness destinations: KAT-marked files in `%APPDATA%/Code/User/prompts` and `%APPDATA%/Code/User/instructions`, the `io.github.upstash/context7`, `io.github.github/github-mcp-server`, `kat/ledger`, and `playwright` servers in `%APPDATA%/Code/User/mcp.json`, and the `~/AppData/Roaming/Code/User/instructions` entry in `chat.instructionsFilesLocations`. Clearing these also clears VS Code's "Keep your customizations working" migration notice, since VS Code's Copilot runtime already reads the `~/.copilot` copies.
 
 Two Codex destinations do not fit the "own a directory and clean everything in it" model, so they are handled by targeted cleanup instead.
 
@@ -137,12 +152,12 @@ The managed VS Code safeguard payload keeps duplicate-context settings plus tool
 
 ### Copilot VS Code vs Copilot CLI
 
-Both are rendered from the same canonical agent metadata, but they do not load the same artifact types.
+Both are rendered from the same canonical agent metadata. At user level they share one runtime and one destination (`~/.copilot`); see footnote ⁶ under [Rendered Destinations](#rendered-destinations).
 
-- VS Code agent output is published as `.agent.md` prompt files.
-- Copilot CLI agent output is published under `~/.copilot/agents`.
-- VS Code-only orchestration fields (`agents.subAgents`, `agents.handoffs`) are intentionally omitted from CLI output.
-- VS Code supports slash commands through prompt files and skills, not through Claude-style nested skill commands.
+- Repo-scoped agent output is published as `.github/agents/*.agent.md` using the VS Code render, which both surfaces read.
+- User-level agent output is published under `~/.copilot/agents` using the Copilot CLI render.
+- VS Code-only orchestration fields (`agents.subAgents`, `agents.handoffs`) are emitted only in the repo-scoped VS Code render.
+- VS Code supports slash commands through skills, not through Claude-style nested skill commands.
 
 ### Claude Agents vs Commands vs Skills
 

@@ -562,7 +562,6 @@ function Get-ManagedContexts {
 
     $managedContexts = @(
         @{ Root = 'C:\BTR'; ScanRoots = @((Join-Path 'C:\BTR' '.editorconfig')) },
-        @{ Root = $Roots.VscodeRoot; ScanRoots = @((Join-Path $Roots.VscodeRoot 'prompts'), (Join-Path $Roots.VscodeRoot 'instructions')) },
         @{ Root = $Roots.CopilotRoot; ScanRoots = @((Join-Path $Roots.CopilotRoot 'agents'), (Join-Path $Roots.CopilotRoot 'instructions'), (Join-Path $Roots.CopilotRoot 'skills')) },
         @{ Root = $Roots.ClaudeRoot; ScanRoots = @((Join-Path $Roots.ClaudeRoot 'agents'), (Join-Path $Roots.ClaudeRoot 'instructions'), (Join-Path $Roots.ClaudeRoot 'rules'), (Join-Path $Roots.ClaudeRoot 'skills'), (Join-Path $Roots.ClaudeRoot 'CLAUDE.md')) }
     )
@@ -576,6 +575,139 @@ function Get-ManagedContexts {
     }
 
     return @($managedContexts)
+}
+
+function Get-LegacyArtifacts {
+    param([object]$Roots)
+
+    # Destinations KAT used to publish to. Add an entry whenever a destination or file is retired so
+    # existing installs get cleaned up; entries are removed only while KAT still owns them.
+    #   ManagedFiles  - KAT-marked files (CreatedBy=KAT) under Path; unmarked user files are kept.
+    #   McpServer     - the exact server key KAT's installer wrote into a client MCP config.
+    #   VsCodeSetting - a key KAT wrote into a VS Code user setting object (or the whole setting when Key is empty).
+    $vsCodeMcpPath = Join-Path $Roots.VscodeRoot 'mcp.json'
+
+    return @(
+        # VS Code's Copilot runtime reads ~/.copilot; these Code\User copies only fed the deprecated Local harness.
+        [pscustomobject]@{ Kind = 'ManagedFiles'; Label = 'VS Code user agents'; Path = (Join-Path $Roots.VscodeRoot 'prompts') }
+        [pscustomobject]@{ Kind = 'ManagedFiles'; Label = 'VS Code user instructions'; Path = (Join-Path $Roots.VscodeRoot 'instructions') }
+        [pscustomobject]@{ Kind = 'McpServer'; Label = 'Context7 (VS Code mcp.json)'; Path = $vsCodeMcpPath; ServersProperty = 'servers'; Name = 'io.github.upstash/context7' }
+        [pscustomobject]@{ Kind = 'McpServer'; Label = 'GitHub (VS Code mcp.json)'; Path = $vsCodeMcpPath; ServersProperty = 'servers'; Name = 'io.github.github/github-mcp-server' }
+        [pscustomobject]@{ Kind = 'McpServer'; Label = 'KatLedger (VS Code mcp.json)'; Path = $vsCodeMcpPath; ServersProperty = 'servers'; Name = 'kat/ledger' }
+        [pscustomobject]@{ Kind = 'McpServer'; Label = 'Playwright (VS Code mcp.json)'; Path = $vsCodeMcpPath; ServersProperty = 'servers'; Name = 'playwright' }
+        [pscustomobject]@{ Kind = 'VsCodeSetting'; Label = 'VS Code Code\User\instructions search location'; Setting = 'chat.instructionsFilesLocations'; Key = '~/AppData/Roaming/Code/User/instructions' }
+    )
+}
+
+function Add-LegacyCleanupRecord {
+    param(
+        [object]$Artifact,
+        [string]$Status,
+        [string]$Path,
+        [string]$Detail = $null
+    )
+
+    Add-DeploymentRecord -Category 'legacy' -Id $Artifact.Label -Target $Artifact.Kind -Status $Status -Path $Path -Detail $Detail
+}
+
+function Remove-LegacyManagedFiles {
+    param([object]$Artifact)
+
+    if (-not (Test-Path -LiteralPath $Artifact.Path -PathType Container)) { return }
+
+    $ownedPaths = @(Get-LegacyManagedPaths -ScanRoots @($Artifact.Path) -RepositoryRoot $repoRoot | Where-Object { $_ -ne $Artifact.Path })
+    foreach ($ownedPath in ($ownedPaths | Sort-Object Length -Descending)) {
+        if (-not (Test-Path -LiteralPath $ownedPath)) { continue }
+
+        [void](Remove-KatManagedPath -Path $ownedPath -RepositoryRoot $repoRoot)
+        if (Test-Path -LiteralPath $ownedPath) {
+            Add-BlockedPath $ownedPath
+            Add-LegacyCleanupRecord -Artifact $Artifact -Status 'blocked' -Path $ownedPath -Detail 'file not removed (close VS Code)'
+        }
+        else {
+            Add-LegacyCleanupRecord -Artifact $Artifact -Status 'removed' -Path $ownedPath
+        }
+    }
+
+    Remove-EmptyDirectories -ScanRoots @($Artifact.Path)
+}
+
+function Remove-LegacyMcpServer {
+    param([object]$Artifact)
+
+    if (-not (Test-Path -LiteralPath $Artifact.Path)) { return }
+
+    try {
+        $config = Read-KatJsonDocument -Path $Artifact.Path -DefaultFactory { [pscustomobject]@{} }
+        $servers = Get-Prop $config $Artifact.ServersProperty
+        if ($null -eq $servers -or $null -eq $servers.PSObject.Properties[$Artifact.Name]) { return }
+
+        $servers.PSObject.Properties.Remove($Artifact.Name)
+        Write-KatJsonDocument -Path $Artifact.Path -Document $config
+        Add-LegacyCleanupRecord -Artifact $Artifact -Status 'removed' -Path $Artifact.Path
+    }
+    catch {
+        Add-LegacyCleanupRecord -Artifact $Artifact -Status 'blocked' -Path $Artifact.Path -Detail $_.Exception.Message
+    }
+}
+
+function Remove-LegacyVsCodeSetting {
+    param([object]$Artifact)
+
+    $settingsPath = Join-Path $env:APPDATA 'Code\User\settings.json'
+    if (-not (Test-Path -LiteralPath $settingsPath)) { return }
+
+    try {
+        $settings = ConvertFrom-KatJsonWithCommentsAsHashtable (Get-Content -LiteralPath $settingsPath -Raw)
+        if ($null -eq $settings -or -not $settings.Contains($Artifact.Setting)) { return }
+
+        if ([string]::IsNullOrEmpty($Artifact.Key)) {
+            $settings.Remove($Artifact.Setting)
+        }
+        else {
+            $value = $settings[$Artifact.Setting]
+            if ($value -isnot [System.Collections.IDictionary] -or -not $value.Contains($Artifact.Key)) { return }
+
+            $value.Remove($Artifact.Key)
+            if ($value.Count -eq 0) {
+                $settings.Remove($Artifact.Setting)
+            }
+        }
+
+        Write-KatJsonDocument -Path $settingsPath -Document $settings
+        Add-LegacyCleanupRecord -Artifact $Artifact -Status 'removed' -Path $settingsPath
+    }
+    catch {
+        Add-LegacyCleanupRecord -Artifact $Artifact -Status 'blocked' -Path $settingsPath -Detail $_.Exception.Message
+    }
+}
+
+function Invoke-LegacyCleanup {
+    param([object]$Roots)
+
+    foreach ($artifact in @(Get-LegacyArtifacts -Roots $Roots)) {
+        switch ($artifact.Kind) {
+            'ManagedFiles'  { Remove-LegacyManagedFiles -Artifact $artifact }
+            'McpServer'     { Remove-LegacyMcpServer -Artifact $artifact }
+            'VsCodeSetting' { Remove-LegacyVsCodeSetting -Artifact $artifact }
+            default         { throw "Unknown legacy artifact kind '$($artifact.Kind)'." }
+        }
+    }
+}
+
+function Write-LegacyCleanupReport {
+    $records = @($deploymentRecords | Where-Object Category -eq 'legacy')
+    if ($records.Count -eq 0) { return }
+
+    Write-Host '--- Legacy Cleanup ---' -ForegroundColor DarkYellow
+    foreach ($record in $records) {
+        $line = "- $($record.Status): $($record.Id) - $(Format-ManagedPath -Path $record.Path)"
+        if (-not [string]::IsNullOrWhiteSpace([string]$record.Detail)) {
+            $line += " ($($record.Detail))"
+        }
+        Write-Host $line -ForegroundColor $(if ($record.Status -eq 'blocked') { 'Red' } else { 'DarkYellow' })
+    }
+    Write-Host ''
 }
 
 function Publish-EditorConfig {
@@ -901,8 +1033,19 @@ function Publish-Agents {
         $agentRepositories = @($definition.Repositories)
         $agentMatrixValue = if ($agentRepositories.Count -gt 0) { 'repository' } else { 'global' }
         $repoMissing = $false
+        $vsCodeEnabled = Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'vscode'
+        $copilotCliEnabled = Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'cli'
+        $copilotUserPath = $null
+        $copilotUserSucceeded = $false
 
-        if (Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'vscode') {
+        # VS Code's Copilot runtime, Copilot CLI and the Copilot app share ~/.copilot/agents, so one render serves both sub-clients.
+        if ($agentRepositories.Count -eq 0 -and ($vsCodeEnabled -or $copilotCliEnabled)) {
+            $copilotUserPath = Join-Path (Join-Path $Roots.CopilotRoot 'agents') ($id + '.agent.md')
+            $content = ConvertTo-CopilotAgentDocument -Meta $definition.Meta -Body $definition.Body -Client 'copilotCli'
+            $copilotUserSucceeded = Write-ManagedFile -Path $copilotUserPath -Content $content -ValidationLabel "Agent '$id' for Copilot"
+        }
+
+        if ($vsCodeEnabled) {
             $content = ConvertTo-CopilotAgentDocument -Meta $definition.Meta -Body $definition.Body -Client 'vscode'
             $publishTargets = New-Object System.Collections.Generic.List[string]
             $succeeded = $true
@@ -910,9 +1053,8 @@ function Publish-Agents {
             $missingRepoPaths = [System.Collections.Generic.List[string]]::new()
 
             if ($agentRepositories.Count -eq 0) {
-                $path = Join-Path (Join-Path $Roots.VscodeRoot 'prompts') ($id + '.agent.md')
-                $publishTargets.Add($path)
-                $succeeded = Write-ManagedFile -Path $path -Content $content -ValidationLabel "Agent '$id' for VS Code"
+                $publishTargets.Add($copilotUserPath)
+                $succeeded = $copilotUserSucceeded
             }
             else {
                 foreach ($agentRepositoryRoot in $agentRepositories) {
@@ -936,12 +1078,9 @@ function Publish-Agents {
             Add-DeploymentRecord -Category 'agent' -Id $id -Target 'vscode' -Status 'disabled' -MatrixValue 'excluded'
         }
 
-        if (Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'cli') {
+        if ($copilotCliEnabled) {
             if ($agentRepositories.Count -eq 0) {
-                $path = Join-Path (Join-Path $Roots.CopilotRoot 'agents') ($id + '.agent.md')
-                $content = ConvertTo-CopilotAgentDocument -Meta $definition.Meta -Body $definition.Body -Client 'copilotCli'
-                $succeeded = Write-ManagedFile -Path $path -Content $content -ValidationLabel "Agent '$id' for Claude"
-                Add-DeploymentRecord -Category 'agent' -Id $id -Target 'copilotCli' -Status $(if ($succeeded) { 'ok' } else { 'blocked' }) -Path $path -MatrixValue $(if ($succeeded) { 'global' } else { $null })
+                Add-DeploymentRecord -Category 'agent' -Id $id -Target 'copilotCli' -Status $(if ($copilotUserSucceeded) { 'ok' } else { 'blocked' }) -Path $copilotUserPath -MatrixValue $(if ($copilotUserSucceeded) { 'global' } else { $null })
             }
             else {
                 # Repo-scoped: copilotCli reads .github/agents/ — covered by the vscode deployment above
@@ -1068,6 +1207,17 @@ function Publish-Instructions {
         # writes to ~/.codex/AGENTS.md, which Copilot never reads.
         $codexServesCopilot = $instructionRepositories.Count -gt 0 -and (Test-CodexEnabled -Enabled $enabled)
         $codexServesCopilotDetail = 'codex enabled: AGENTS.md serves Copilot; .github/instructions omitted to avoid duplicate rules'
+        $vsCodeEnabled = Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'vscode'
+        $copilotCliEnabled = Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'cli'
+        $copilotUserPath = $null
+        $copilotUserSucceeded = $false
+
+        # VS Code's Copilot runtime, Copilot CLI and the Copilot app share ~/.copilot/instructions, so one render serves both sub-clients.
+        if ($instructionRepositories.Count -eq 0 -and ($vsCodeEnabled -or $copilotCliEnabled)) {
+            $copilotUserPath = Join-Path (Join-Path $Roots.CopilotRoot 'instructions') ($id + '.instructions.md')
+            $content = ConvertTo-CopilotInstructionDocument -Meta $definition.Meta -Body $definition.Body -Client 'copilotCli'
+            $copilotUserSucceeded = Write-ManagedFile -Path $copilotUserPath -Content $content -ValidationLabel "Instruction '$id' for Copilot"
+        }
 
         if ($codexServesCopilot) {
             foreach ($copilotTarget in @('vscode', 'copilotCli')) {
@@ -1080,7 +1230,7 @@ function Publish-Instructions {
                 }
             }
         }
-        elseif (Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'vscode') {
+        elseif ($vsCodeEnabled) {
             $content = ConvertTo-CopilotInstructionDocument -Meta $definition.Meta -Body $definition.Body -Client 'vscode'
             $publishTargets = New-Object System.Collections.Generic.List[string]
             $succeeded = $true
@@ -1088,9 +1238,8 @@ function Publish-Instructions {
             $missingRepoPaths = [System.Collections.Generic.List[string]]::new()
 
             if ($instructionRepositories.Count -eq 0) {
-                $path = Join-Path (Join-Path $Roots.VscodeRoot 'instructions') ($id + '.instructions.md')
-                $publishTargets.Add($path)
-                $succeeded = Write-ManagedFile -Path $path -Content $content -ValidationLabel "Instruction '$id' for Copilot CLI"
+                $publishTargets.Add($copilotUserPath)
+                $succeeded = $copilotUserSucceeded
             }
             else {
                 foreach ($instructionRepositoryRoot in $instructionRepositories) {
@@ -1117,16 +1266,13 @@ function Publish-Instructions {
         if ($codexServesCopilot) {
             # Recorded alongside the vscode target above.
         }
-        elseif (Test-CopilotSubClientEnabled -Enabled $enabled -SubClient 'cli') {
+        elseif ($copilotCliEnabled) {
             if ($instructionRepositories.Count -gt 0) {
                 # Repo-scoped: copilotCli reads .github/instructions/ — covered by the vscode deployment above
                 Add-DeploymentRecord -Category 'instruction' -Id $id -Target 'copilotCli' -Status $(if ($repoMissing) { 'blocked' } else { 'ok' }) -MatrixValue $(if ($repoMissing) { $null } else { 'repository' }) -Detail $(if ($repoMissing) { "destination '$($missingRepoPaths -join '; ')' does not exist" } else { $null }) -MatrixScoped $instructionScopedValue
             }
             else {
-                $path = Join-Path (Join-Path $Roots.CopilotRoot 'instructions') ($id + '.instructions.md')
-                $content = ConvertTo-CopilotInstructionDocument -Meta $definition.Meta -Body $definition.Body -Client 'copilotCli'
-                $succeeded = Write-ManagedFile -Path $path -Content $content -ValidationLabel "Instruction '$id' for Claude"
-                Add-DeploymentRecord -Category 'instruction' -Id $id -Target 'copilotCli' -Status $(if ($succeeded) { 'ok' } else { 'blocked' }) -Path $path -MatrixValue 'global' -MatrixScoped $instructionScopedValue
+                Add-DeploymentRecord -Category 'instruction' -Id $id -Target 'copilotCli' -Status $(if ($copilotUserSucceeded) { 'ok' } else { 'blocked' }) -Path $copilotUserPath -MatrixValue 'global' -MatrixScoped $instructionScopedValue
             }
         }
         else {
@@ -2984,11 +3130,13 @@ function Write-McpDeploymentMatrix {
         $cellColors = @($null)
 
         foreach ($target in $mcpDisplayTargets) {
-            $record = $group.Group | Where-Object Target -eq $target | Select-Object -First 1
+            $record = $group.Group | Where-Object Target -eq $target | Sort-Object { if ($_.Status -eq 'ok') { 0 } elseif ($_.Status -eq 'removed') { 2 } else { 1 } } | Select-Object -First 1
             $displayValue = if ($null -eq $record) {
                 'excluded'
             } elseif ($record.Status -eq 'ok') {
                 'installed'
+            } elseif ($record.Status -eq 'removed') {
+                'removed'
             } elseif ($record.Status -eq 'unsupported') {
                 $detail = if (-not [string]::IsNullOrWhiteSpace([string]$record.Detail)) { [string]$record.Detail } else { 'not supported for this client' }
                 $marker = Get-FootnoteMarker -Footnotes $footnotes -Detail $detail -FootnoteColors $footnoteColors -Color 'DarkYellow'
@@ -3004,7 +3152,7 @@ function Write-McpDeploymentMatrix {
             }
 
             $cells      += $displayValue
-            $cellColors += if ($displayValue -like 'blocked*') { 'Red' } elseif ($displayValue -like 'skipped*') { 'DarkYellow' } elseif ($displayValue -like 'unsupported*') { 'DarkYellow' } elseif ($displayValue -eq 'excluded') { 'DarkYellow' } else { $null }
+            $cellColors += if ($displayValue -like 'blocked*') { 'Red' } elseif ($displayValue -like 'skipped*') { 'DarkYellow' } elseif ($displayValue -like 'unsupported*') { 'DarkYellow' } elseif ($displayValue -in @('excluded', 'removed')) { 'DarkYellow' } else { $null }
         }
 
         if ($cells.Count -gt 1 -and -not @($cells[1..($cells.Count - 1)] | Where-Object { [string]$_ -ne 'excluded' })) { continue }
@@ -3045,6 +3193,7 @@ function Write-SyncReport {
     Write-DeploymentMatrix -ArtifactWidth $globalArtifactWidth
     Write-CompatibilitySummary -ArtifactWidth $globalArtifactWidth
     Write-ArtifactLocationsTable
+    Write-LegacyCleanupReport
     Write-PhaseTimingTable
 
     if ($skippedPaths.Count -gt 0) {
@@ -3182,11 +3331,11 @@ function Write-InstalledToolsTable {
 function Add-McpDeploymentRecords {
     param(
         [string]$ProductName,
-        [object]$PassThruResult
+        [object]$PassThruResult,
+        [bool]$IncludeVsCode = $false
     )
 
     $clientTargetMap = @{
-        'vscode'      = 'vscode'
         'copilot-cli' = 'copilotCli'
         'claude'      = 'claude'
         'environment' = 'install'
@@ -3214,6 +3363,9 @@ function Add-McpDeploymentRecords {
         }
 
         Add-DeploymentRecord -Category 'mcp' -Id $ProductName -Target $target -Status $mappedStatus -Path $path -Detail $detail
+        if ($target -eq 'copilotCli' -and $IncludeVsCode) {
+            Add-DeploymentRecord -Category 'mcp' -Id $ProductName -Target 'vscode' -Status $mappedStatus -Path $path -Detail $detail
+        }
     }
 }
 
@@ -3281,8 +3433,9 @@ function Invoke-McpBootstrap {
     }
 
     $skipParams = @{}
-    if (-not (Test-McpClientEnabled -McpConfig $McpConfig -Client 'vscode')) { $skipParams['SkipVsCode'] = $true }
-    if (-not (Test-McpClientEnabled -McpConfig $McpConfig -Client 'cli'))    { $skipParams['SkipCopilotCli'] = $true }
+    $vsCodeEnabled = Test-McpClientEnabled -McpConfig $McpConfig -Client 'vscode'
+    # VS Code's Copilot runtime reads ~/.copilot/mcp-config.json, so either Copilot sub-client needs it.
+    if (-not $vsCodeEnabled -and -not (Test-McpClientEnabled -McpConfig $McpConfig -Client 'cli')) { $skipParams['SkipCopilotCli'] = $true }
     if (-not (Test-McpClientEnabled -McpConfig $McpConfig -Client 'claude')) { $skipParams['SkipClaude'] = $true }
     if ($NonInteractive) { $skipParams['NonInteractive'] = $true }
 
@@ -3295,17 +3448,17 @@ function Invoke-McpBootstrap {
     Write-BootstrapNoClientWarnings -ProductName $ProductName -CheckResult $checkResult
 
     if ($isCompliant -and -not $hasBlocked -and -not $needsInstall) {
-        Add-McpDeploymentRecords -ProductName $ProductName -PassThruResult $checkResult
+        Add-McpDeploymentRecords -ProductName $ProductName -PassThruResult $checkResult -IncludeVsCode $vsCodeEnabled
         return
     }
 
     if ($NonInteractive -and $hasBlocked -and -not $needsInstall) {
-        Add-McpDeploymentRecords -ProductName $ProductName -PassThruResult $checkResult
+        Add-McpDeploymentRecords -ProductName $ProductName -PassThruResult $checkResult -IncludeVsCode $vsCodeEnabled
         return
     }
 
     $applyResult = & $helperScriptPath @skipParams -PassThru
-    Add-McpDeploymentRecords -ProductName $ProductName -PassThruResult $applyResult
+    Add-McpDeploymentRecords -ProductName $ProductName -PassThruResult $applyResult -IncludeVsCode $vsCodeEnabled
 }
 
 function Invoke-PolicySync {
@@ -3356,6 +3509,10 @@ function Invoke-PolicySync {
 
                 Clear-ManagedRoot -Root $context.Root -ScanRoots $context.ScanRoots -RepositoryRoot $repoRoot -CollapseEmptyToRoot $collapseEmptyToRoot
             }
+        }
+
+        Invoke-SyncPhase -Name 'Removing legacy artifacts' -Action {
+            Invoke-LegacyCleanup -Roots $roots
         }
 
         Invoke-SyncPhase -Name 'Publishing editorconfig and terminal files' -Action {

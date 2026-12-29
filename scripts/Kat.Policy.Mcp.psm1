@@ -585,12 +585,11 @@ function Write-KatResultSummary {
 	}
 
 	$clientColumnMap = @{
-		'vscode'      = 0
-		'copilot-cli' = 1
-		'claude'      = 2
+		'copilot-cli' = 0
+		'claude'      = 1
 	}
 
-	$columnResults = [object[]]@($null, $null, $null)
+	$columnResults = [object[]]@($null, $null)
 	foreach ($result in @($Results)) {
 		$client = [string](Get-KatProp $result 'Client')
 		if ($clientColumnMap.ContainsKey($client) -and $null -eq $columnResults[$clientColumnMap[$client]]) {
@@ -633,26 +632,25 @@ function Write-KatResultSummary {
 		}
 	}
 
-	$vsCodeInfo = & $getCellInfo $columnResults[0]
-	$cliInfo    = & $getCellInfo $columnResults[1]
-	$claudeInfo = & $getCellInfo $columnResults[2]
+	$copilotInfo = & $getCellInfo $columnResults[0]
+	$claudeInfo  = & $getCellInfo $columnResults[1]
 
 	$serverColWidth = [Math]::Max('mcp server'.Length, $ServerName.Length) + 2
 	$statusColWidth = 12
 
 	$rows = @([pscustomobject]@{
-		Cells      = @($ServerName, $vsCodeInfo.Value, $cliInfo.Value, $claudeInfo.Value)
-		CellColors = @($null, $vsCodeInfo.Color, $cliInfo.Color, $claudeInfo.Color)
+		Cells      = @($ServerName, $copilotInfo.Value, $claudeInfo.Value)
+		CellColors = @($null, $copilotInfo.Color, $claudeInfo.Color)
 	})
 
 	Write-AsciiTable `
 		-Title '--- MCP Server Deployment Status ---' `
-		-Headers @('mcp server', 'vscode', 'cli', 'claude') `
+		-Headers @('mcp server', 'copilot', 'claude') `
 		-Rows $rows `
 		-Color 'Green' `
-		-FixedWidths @($serverColWidth, $statusColWidth, $statusColWidth, $statusColWidth) `
-		-Alignments @('left', 'status', 'status', 'status') `
-		-HeaderAlignments @('left', 'center', 'center', 'center') `
+		-FixedWidths @($serverColWidth, $statusColWidth, $statusColWidth) `
+		-Alignments @('left', 'status', 'status') `
+		-HeaderAlignments @('left', 'center', 'center') `
 		-Footnotes $footnotes `
 		-FootnoteColors $footnoteColors
 }

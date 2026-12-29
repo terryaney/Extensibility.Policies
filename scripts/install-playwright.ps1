@@ -1,6 +1,5 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [switch]$SkipVsCode,
     [switch]$SkipCopilotCli,
     [switch]$SkipClaude,
     [switch]$CheckOnly,
@@ -58,7 +57,7 @@ function New-PlaywrightServerDefinition {
 
 function Set-PlaywrightClient {
     param(
-        [ValidateSet('vscode', 'copilot-cli', 'claude')]
+        [ValidateSet('copilot-cli', 'claude')]
         [string]$Client,
         [string]$ConfigPath,
         [string]$ServersPropertyName,
@@ -73,13 +72,11 @@ function Set-PlaywrightClient {
     }
 
     $clientInstalled = switch ($Client) {
-        'vscode' { Test-KatVsCodeInstalled }
         'copilot-cli' { Test-KatCopilotCliInstalled }
         'claude' { Test-KatClaudeInstalled }
     }
     if (-not $clientInstalled) {
         $detail = switch ($Client) {
-            'vscode' { 'VS Code user profile was not detected.' }
             'copilot-cli' { 'Copilot CLI is not installed; no client artifacts were created.' }
             'claude' { 'Claude CLI/extension not detected.' }
         }
@@ -131,9 +128,6 @@ function Set-PlaywrightClient {
 if (-not (Test-KatCommandAvailable -Name 'npx')) {
     Add-Result -Client 'environment' -Status 'blocked' -Method 'command' -Path $script:command -Detail 'npx is required to run the Microsoft Playwright MCP server. Install Node.js 18 or newer.'
 }
-
-$vscodeConfigPath = Join-Path (Join-Path $env:APPDATA 'Code\User') 'mcp.json'
-Set-PlaywrightClient -Client 'vscode' -ConfigPath $vscodeConfigPath -ServersPropertyName 'servers' -Type 'stdio' -Skip:$SkipVsCode
 
 $copilotConfigPath = Join-Path (Join-Path $env:USERPROFILE '.copilot') 'mcp-config.json'
 Set-PlaywrightClient -Client 'copilot-cli' -ConfigPath $copilotConfigPath -ServersPropertyName 'mcpServers' -Type 'local' -IncludeTools -Skip:$SkipCopilotCli
