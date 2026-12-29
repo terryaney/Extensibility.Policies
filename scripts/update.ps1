@@ -591,6 +591,260 @@ function Publish-EditorConfig {
     Add-DeploymentRecord -Category 'link' -Id '.editorconfig' -Target 'btr' -Status $(if ($editorConfigSucceeded) { 'ok' } else { 'blocked' }) -Path $targetPath
 }
 
+function Invoke-ConfigurationCommand {
+    param([string]$Command, [string[]]$Arguments)
+
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = @(& $Command @Arguments 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Command failed ($LASTEXITCODE): $(Get-CommandOutputSummary -Output $output)"
+    }
+    return $output
+}
+
+function Assert-ConfigurationDirectory {
+    param([string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Ignore
+    if ($null -ne $item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "Expected a regular directory: $Path"
+    }
+}
+
+function Copy-ConfigurationAsset {
+    param([string]$Path, [string]$SourcePath)
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Ignore
+    if ($null -ne $item) {
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular file: $Path"
+        }
+        $owned = $item.IsReadOnly -and (Test-KatMarker -Path $Path)
+        if (-not $owned -and -not $Overwrite) {
+            return $false
+        }
+        if ($owned -and (Get-FileHash -LiteralPath $Path).Hash -eq (Get-FileHash -LiteralPath $SourcePath).Hash) {
+            return $true
+        }
+    }
+
+    if (-not (Copy-ManagedFile -Path $Path -SourcePath $SourcePath -ForceOwnedPath ([bool]$Overwrite)) -or
+        -not (Test-KatMarker -Path $Path) -or -not (Get-Item -LiteralPath $Path).IsReadOnly) {
+        throw "Could not copy and mark the file as KAT-owned: $Path"
+    }
+    return $true
+}
+
+function Publish-NuGetFeedReadme {
+    param([string]$FeedRoot, [string]$AssetRoot)
+
+    $path = Join-Path $FeedRoot 'readme.md'
+    $status = 'ok'
+    $detail = $null
+    try {
+        Assert-ConfigurationDirectory -Path $FeedRoot
+        if (-not (Copy-ConfigurationAsset -Path $path -SourcePath (Join-Path $AssetRoot 'readme.md'))) {
+            $status = 'skipped'
+            $detail = 'existing README is not read-only and KAT-owned; run update.ps1 with -Overwrite to replace it'
+        }
+    }
+    catch {
+        $status = 'blocked'
+        $detail = $_.Exception.Message
+    }
+    Add-DeploymentRecord -Category 'config' -Id 'NuGet feeds README' -Target 'nugetReadme' -Status $status -Path $path -Detail $detail
+}
+
+function Sync-GemFireRegistration {
+    param([string]$Path, [bool]$Enabled)
+
+    $sourceName = 'GemFire Packages'
+    $configPath = Join-Path $env:APPDATA 'NuGet\NuGet.Config'
+    $receiptPath = Join-Path $env:LOCALAPPDATA 'KatPolicies\gemfire-nuget-source.txt'
+    $owned = (Test-Path -LiteralPath $receiptPath -PathType Leaf) -and
+        ((Get-Content -LiteralPath $receiptPath -Raw).Trim() -eq $Path)
+
+    if (-not $Enabled -and -not $owned) { return $false }
+    if (-not (Test-Path -LiteralPath $configPath)) {
+        if (-not $Enabled) {
+            Remove-Item -LiteralPath $receiptPath
+            return $false
+        }
+        New-Directory (Split-Path -Parent $configPath)
+        New-Item -ItemType File -Path $configPath -Value '<configuration><packageSources><add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" /></packageSources></configuration>' | Out-Null
+    }
+
+    $options = @('--configfile', $configPath, '--force-english-output')
+    $sources = @(Invoke-ConfigurationCommand -Command 'dotnet' -Arguments (@('nuget', 'list', 'source', '--format', 'Detailed') + $options))
+    $sourcePattern = '^\s*\d+\.\s+' + [regex]::Escape($sourceName) + '\s+\[(Enabled|Disabled)\]\s*$'
+    $sourcePath = $null
+    $sourceEnabled = $false
+    for ($i = 0; $i -lt $sources.Count; $i++) {
+        if ($sources[$i] -match $sourcePattern) {
+            $sourceEnabled = $Matches[1] -eq 'Enabled'
+            if ($i + 1 -ge $sources.Count) { throw "Could not determine the path for NuGet source '$sourceName'." }
+            $sourcePath = $sources[$i + 1].Trim().TrimEnd('\', '/')
+            break
+        }
+    }
+
+    if (-not $Enabled) {
+        if ($sourcePath -eq $Path) {
+            $null = Invoke-ConfigurationCommand -Command 'dotnet' -Arguments (@('nuget', 'remove', 'source', $sourceName) + $options)
+        }
+        Remove-Item -LiteralPath $receiptPath
+        return ($sourcePath -eq $Path)
+    }
+
+    if ($null -ne $sourcePath -and $sourcePath -ne $Path) {
+        throw "NuGet source '$sourceName' already points to a different location; it was left untouched."
+    }
+    if ($null -ne $sourcePath -and -not $owned -and -not $Overwrite) { return $false }
+
+    if ($null -eq $sourcePath) {
+        $null = Invoke-ConfigurationCommand -Command 'dotnet' -Arguments (@('nuget', 'add', 'source', $Path, '--name', $sourceName) + $options)
+    }
+    elseif (-not $sourceEnabled) {
+        $null = Invoke-ConfigurationCommand -Command 'dotnet' -Arguments (@('nuget', 'enable', 'source', $sourceName) + $options)
+    }
+
+    New-Directory (Split-Path -Parent $receiptPath)
+    Set-Content -LiteralPath $receiptPath -Value $Path
+    return $true
+}
+
+function Sync-GemFireFeed {
+    param([string]$FeedRoot, [string]$AssetRoot, [object]$Enabled)
+
+    $path = Join-Path $FeedRoot 'GemFire'
+    $status = 'ok'
+    $detail = $null
+    try {
+        if ($Enabled -isnot [bool]) { throw 'nugetFeeds.gemFire must be true or false.' }
+        Assert-ConfigurationDirectory -Path $FeedRoot
+        Assert-ConfigurationDirectory -Path $path
+
+        if ($Enabled) {
+            $packages = @(Get-ChildItem -LiteralPath (Join-Path $AssetRoot 'GemFire') -Filter '*.nupkg' -File)
+            if ($packages.Count -eq 0) { throw 'No GemFire packages were found in the policy assets.' }
+            $unmanaged = @(
+                foreach ($package in $packages) {
+                    if (-not (Copy-ConfigurationAsset -Path (Join-Path $path $package.Name) -SourcePath $package.FullName)) {
+                        $package.Name
+                    }
+                }
+            )
+            $registered = Sync-GemFireRegistration -Path $path -Enabled $true
+            if ($unmanaged.Count -gt 0 -or -not $registered) {
+                if (-not $registered) { $unmanaged += 'GemFire Packages source' }
+                $status = 'skipped'
+                $detail = "Left existing items untouched: $($unmanaged -join ', '). Run update.ps1 with -Overwrite to take ownership."
+            }
+        }
+        else {
+            $removed = Sync-GemFireRegistration -Path $path -Enabled $false
+            if (Test-Path -LiteralPath $path -PathType Container) {
+                foreach ($package in Get-ChildItem -LiteralPath $path -Filter '*.nupkg' -File -Force) {
+                    if ($package.IsReadOnly -and -not ($package.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                        (Test-KatMarker -Path $package.FullName)) {
+                        Remove-Item -LiteralPath $package.FullName -Force
+                        $removed = $true
+                    }
+                }
+            }
+            $status = if ($removed) { 'removed' } else { 'skipped' }
+            $detail = if (-not $removed) { 'GemFire is disabled; no KAT-owned items to remove' }
+        }
+    }
+    catch {
+        $status = 'blocked'
+        $detail = $_.Exception.Message
+    }
+    Add-DeploymentRecord -Category 'config' -Id 'GemFire NuGet feed' -Target 'gemFire' -Status $status -Path $path -Detail $detail
+}
+
+function Sync-ConfiguredRemote {
+    param([object]$Entry)
+
+    $name = [string](Get-Prop $Entry 'name')
+    $path = [string](Get-Prop $Entry 'path')
+    $remote = [string](Get-Prop $Entry 'remote')
+    $enabled = Get-Prop $Entry 'enabled'
+    $status = 'ok'
+    $detail = $null
+    $terminalPrompt = $env:GIT_TERMINAL_PROMPT
+    try {
+        if ([string]::IsNullOrWhiteSpace($name)) { throw 'A configured remote requires a name.' }
+        if ($enabled -isnot [bool]) { throw 'Remote enabled must be true or false.' }
+        if (-not $enabled) {
+            $status = 'skipped'
+            $detail = 'remote is disabled; left the destination unchanged'
+            return
+        }
+        if (-not [IO.Path]::IsPathFullyQualified($path)) { throw 'Remote path must be absolute.' }
+        $path = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($path))
+        if ([string]::IsNullOrWhiteSpace($remote)) { throw 'A configured remote requires a Git URL or source path.' }
+        $gitOptions = @()
+        if ($NonInteractive) {
+            $env:GIT_TERMINAL_PROMPT = '0'
+            $gitOptions = @('-c', 'credential.interactive=false')
+        }
+        Assert-ConfigurationDirectory -Path $Path
+        if (-not (Test-Path -LiteralPath $Path)) {
+            New-Directory (Split-Path -Parent $Path)
+            $null = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('clone', '--', $Remote, $Path))
+            return
+        }
+
+        $gitOptions += @('-C', $Path)
+        $root = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('rev-parse', '--show-toplevel'))
+        if (($root -replace '/', '\') -ne $Path) { throw 'Destination is not the root of a Git checkout.' }
+        $changes = @(Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('status', '--porcelain', '--untracked-files=normal')))
+        if ($changes.Count -gt 0) {
+            $status = 'skipped'
+            $detail = 'dirty worktree; left the checkout unchanged'
+            return
+        }
+
+        $origin = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('config', '--local', '--get', 'remote.origin.url'))
+        if ($origin -cne $Remote) { throw 'Git origin does not match the configured remote.' }
+        $branch = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('rev-parse', '--abbrev-ref', 'HEAD'))
+        if ($branch -eq 'HEAD') {
+            $status = 'skipped'
+            $detail = 'detached HEAD; left the checkout unchanged'
+            return
+        }
+        $branchRemote = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('config', '--get', "branch.$branch.remote"))
+        $mergeRef = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('config', '--get', "branch.$branch.merge"))
+        if ($branchRemote -ne 'origin' -or $mergeRef -notlike 'refs/heads/*') {
+            throw 'The current branch must track a branch on origin.'
+        }
+
+        $null = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('fetch', 'origin', $mergeRef))
+        $counts = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('rev-list', '--left-right', '--count', 'HEAD...FETCH_HEAD'))
+        if ($counts -notmatch '^(\d+)\s+(\d+)$') { throw 'Could not determine the local and remote commit counts.' }
+        if ([int]$Matches[1] -gt 0) {
+            $status = 'skipped'
+            $detail = 'local commits not on origin; left the checkout unchanged'
+        }
+        elseif ([int]$Matches[2] -gt 0) {
+            $null = Invoke-ConfigurationCommand -Command 'git' -Arguments ($gitOptions + @('merge', '--ff-only', '--no-overwrite-ignore', 'FETCH_HEAD'))
+        }
+        else {
+            $detail = 'already compliant'
+        }
+    }
+    catch {
+        $status = 'blocked'
+        $detail = $_.Exception.Message
+    }
+    finally {
+        if ($NonInteractive) { $env:GIT_TERMINAL_PROMPT = $terminalPrompt }
+        $label = if ([string]::IsNullOrWhiteSpace($name)) { 'Unnamed Git remote' } else { $name }
+        Add-DeploymentRecord -Category 'remote' -Id $label -Target 'git' -Status $status -Path $path -Detail $detail
+    }
+}
+
 function Publish-TerminalFiles {
     param([object]$Roots)
 
@@ -3109,6 +3363,19 @@ function Invoke-PolicySync {
             Publish-TerminalFiles -Roots $roots
         }
 
+        $sharedSettings = Get-SharedMeta
+        Invoke-SyncPhase -Name 'Syncing local NuGet feeds' -Action {
+            $assets = Join-Path $repoRoot 'NuGetFeeds'
+            Publish-NuGetFeedReadme -FeedRoot 'C:\BTR\NuGetFeeds' -AssetRoot $assets
+            Sync-GemFireFeed -FeedRoot 'C:\BTR\NuGetFeeds' -AssetRoot $assets -Enabled (Get-Prop (Get-Prop $sharedSettings 'nugetFeeds') 'gemFire')
+        }
+
+        Invoke-SyncPhase -Name 'Syncing configured Git remotes' -Action {
+            foreach ($entry in (Get-Prop $sharedSettings 'remotes')) {
+                Sync-ConfiguredRemote -Entry $entry
+            }
+        }
+
         Invoke-SyncPhase -Name 'Publishing agents' -Action {
             Publish-Agents -Roots $roots -Definitions $allAgentDefinitions
         }
@@ -3442,24 +3709,40 @@ function Write-ConfigurationLocationsTable {
         [pscustomobject]@{ Category = 'link'; Target = 'btr';             Type = '.editorconfig';           SuccessStatus = 'installed' }
         [pscustomobject]@{ Category = 'link'; Target = 'terminal';        Type = 'Windows Terminal';       SuccessStatus = 'installed' }
         [pscustomobject]@{ Category = 'config'; Target = 'vscodeSettings'; Type = 'VS Code Copilot Chat'; SuccessStatus = 'configured' }
+        [pscustomobject]@{ Category = 'config'; Target = 'nugetReadme';    Type = 'NuGet feeds README';   SuccessStatus = 'installed' }
+        [pscustomobject]@{ Category = 'config'; Target = 'gemFire';        Type = 'GemFire NuGet feed';   SuccessStatus = 'configured' }
     )
 
-    foreach ($configurationTarget in $configurationTargets) {
-        $records = @($deploymentRecords | Where-Object {
-            $_.Category -eq $configurationTarget.Category -and
-            $_.Target -eq $configurationTarget.Target
-        })
-        if ($records.Count -eq 0) { continue }
+    $configurations = @(
+        foreach ($target in $configurationTargets) {
+            $records = @($deploymentRecords | Where-Object {
+                $_.Category -eq $target.Category -and $_.Target -eq $target.Target
+            })
+            if ($records.Count -gt 0) {
+                [pscustomobject]@{ Type = $target.Type; SuccessStatus = $target.SuccessStatus; Records = $records }
+            }
+        }
+        foreach ($record in $deploymentRecords | Where-Object Category -eq 'remote') {
+            [pscustomobject]@{ Type = $record.Id; SuccessStatus = 'synced'; Records = @($record) }
+        }
+    )
 
+    foreach ($configuration in $configurations) {
+        $records = $configuration.Records
         $blockedRecord = $records | Where-Object Status -eq 'blocked' | Select-Object -First 1
         $skippedRecord = $records | Where-Object Status -eq 'skipped' | Select-Object -First 1
         $okRecord = $records | Where-Object Status -eq 'ok' | Select-Object -First 1
+        $removedRecord = $records | Where-Object Status -eq 'removed' | Select-Object -First 1
 
         if ($null -ne $blockedRecord) {
             $detail = [string]$blockedRecord.Detail
             $displayStatus = if (-not [string]::IsNullOrWhiteSpace($detail)) {
                 "blocked$(Get-FootnoteMarker -Footnotes $footnotes -Detail $detail -FootnoteColors $footnoteColors -Color 'Red')"
             } else { 'blocked' }
+            $statusColor = 'Red'
+        }
+        elseif ($null -ne $removedRecord) {
+            $displayStatus = 'removed'
             $statusColor = 'Red'
         }
         elseif ($null -ne $skippedRecord -and $null -eq $okRecord) {
@@ -3470,17 +3753,17 @@ function Write-ConfigurationLocationsTable {
         }
         else {
             $detail = if ($null -ne $okRecord) { [string]$okRecord.Detail } else { '' }
-            if ($configurationTarget.Category -eq 'config' -and $detail -eq 'already compliant') {
+            if ($detail -eq 'already compliant') {
                 $displayStatus = 'compliant'
             }
             else {
-                $displayStatus = $configurationTarget.SuccessStatus
+                $displayStatus = $configuration.SuccessStatus
             }
             $statusColor = $null
         }
 
         $location = '-'
-        $recordForLocation = if ($null -ne $okRecord) { $okRecord } elseif ($null -ne $blockedRecord) { $blockedRecord } else { $skippedRecord }
+        $recordForLocation = if ($null -ne $okRecord) { $okRecord } elseif ($null -ne $blockedRecord) { $blockedRecord } elseif ($null -ne $removedRecord) { $removedRecord } else { $skippedRecord }
         if ($null -ne $recordForLocation) {
             $path = [string]$recordForLocation.Path
             if (-not [string]::IsNullOrWhiteSpace($path)) {
@@ -3488,7 +3771,7 @@ function Write-ConfigurationLocationsTable {
             }
         }
 
-        $cells = @($configurationTarget.Type, $displayStatus, $location)
+        $cells = @($configuration.Type, $displayStatus, $location)
         $cellColors = @($null, $statusColor, $null)
 
         $rows.Add([pscustomobject]@{

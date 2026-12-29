@@ -84,6 +84,17 @@
 			}
 		}
 	},
+	"nugetFeeds": {
+		"gemFire": true
+	},
+	"remotes": [
+		{
+			"name": "JsonSchemas",
+			"path": "C:\\BTR\\Camelot\\Extensibility\\JsonSchemas",
+			"remote": "https://tfs.acsgs.com/tfs/PDSI/HRS2/_git/HRS%20BTR%20-%20extensibility.camelot.jsonschemas",
+			"enabled": true
+		}
+	],
 	"mcp": {
 		"context7": {
 			"copilot": true,

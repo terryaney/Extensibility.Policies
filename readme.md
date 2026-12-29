@@ -103,6 +103,11 @@ Note: MCP servers are bootstrapped best-effort — if a prerequisite is missing,
 | .editorconfig | Consistent coding styles across Visual Studio, VS Code, and Rider. Deployed to `C:\BTR\`. |
 | Windows Terminal settings | Shared Terminal appearance and profile configuration. |
 | VS Code chat settings | Reduces duplicate context noise and enables chat tooling features. Does **not** force `chat.permissions.default`. |
+| NuGet feeds README | Copies the [canonical README](NuGetFeeds/readme.md) to `C:\BTR\NuGetFeeds`. |
+| GemFire NuGet feed | Copies the bundled packages and registers `GemFire Packages` in user-level NuGet configuration. Use `-Overwrite` to adopt existing assets and a matching registration. Set `nugetFeeds.gemFire` to `false` to remove only KAT-owned packages and the matching KAT-owned registration. |
+| JsonSchemas | Clones the configured TFS repository to `C:\BTR\Camelot\Extensibility\JsonSchemas` or fast-forwards an existing checkout. Dirty worktrees and branches with local commits are left untouched and reported in Configuration Locations. |
+
+Configure GemFire and Git checkouts in [KAT Policies metadata](AI/skills/kat-policies/meta.jsonc). Each `remotes` entry specifies `name`, `path`, `remote`, and `enabled`. Disabled entries are reported as skipped and leave any existing checkout in place.
 
 ### Codex CLI
 
