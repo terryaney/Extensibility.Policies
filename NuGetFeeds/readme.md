@@ -10,6 +10,38 @@ Run `scripts\update.ps1` from Policies to copy the README and packages and regis
 
 Setting `nugetFeeds.gemFire` to `false` in the KAT Policies metadata removes KAT-owned packages and the KAT-owned source registration. It leaves the README, unmanaged files, and unrelated sources alone.
 
+## Registering GemFire on TFS build agents
+
+The TFS job uses the Windows account running the agent service, not the account signed in through Remote Desktop. Copy the approved `.nupkg` files to `D:\tfs.agent\utilities\NuGetFeeds\GemFire` on each build server and make sure the service account can read that folder.
+
+In elevated PowerShell, set `$config` for the server's agent account. If the service account has changed, use its actual profile instead.
+
+**EW.QA (`NT AUTHORITY\NETWORK SERVICE`)**
+
+```powershell
+$config = "$env:windir\ServiceProfiles\NetworkService\AppData\Roaming\NuGet\NuGet.Config"
+```
+
+**NG.QA (`LocalSystem`)**
+
+```powershell
+$config = "$env:windir\System32\config\systemprofile\AppData\Roaming\NuGet\NuGet.Config"
+```
+
+Check the selected config:
+
+```powershell
+dotnet nuget list source --configfile $config
+```
+
+If the config exists and `GemFire Packages` is not listed, add it without replacing the existing sources or proxy settings:
+
+```powershell
+dotnet nuget add source 'D:\tfs.agent\utilities\NuGetFeeds\GemFire' --name 'GemFire Packages' --configfile $config
+```
+
+If the config file does not exist, run the `add source` command without `--configfile $config` from a one-time PowerShell step in the TFS job on that agent. Rerun the build after registering the source. No agent restart is needed.
+
 ## Checking the feed
 
 ```powershell
